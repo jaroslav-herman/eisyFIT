@@ -2045,7 +2045,7 @@ def find_outliers_for_all_cycles(
 
 
 def calculate_hybrid_drt(state: CycleState) -> DRTComputation:
-    from wepy.eis import get_drt
+    from hybdrt.models import DRT
 
     active_mask = state.included
     if int(np.count_nonzero(active_mask)) < 3:
@@ -2056,11 +2056,11 @@ def calculate_hybrid_drt(state: CycleState) -> DRTComputation:
         as_1d_array(frequency),
         as_1d_array(impedance),
     )
-    tau_s, gamma_ohm, ohmic_resistance = get_drt(
-        frequency,
-        impedance,
-        method="hybrid",
-    )
+    drt = DRT()
+    drt.fit_eis(frequency, impedance)
+    tau_s = drt.get_tau_eval(20)
+    gamma_ohm = drt.predict_drt(tau_s)
+    ohmic_resistance = drt.predict_r_inf()
     return DRTComputation(
         tau_s=as_1d_array(tau_s).astype(float),
         gamma_ohm=as_1d_array(gamma_ohm).astype(float),
