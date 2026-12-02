@@ -109,6 +109,7 @@ from eis_services import (
     load_saved_project,
     select_eec_model_from_hybrid_drt,
     detect_eec_parameter_anomalies,
+    eec_component_curves,
     error_column_candidates,
     import_weights_from_errors,
     suggest_eec_parameters,
@@ -1889,6 +1890,9 @@ class EISApplication:
         self.show_spectrum_var = tk.BooleanVar(value=True)
         self.show_all_points_var = tk.BooleanVar(value=False)
         self.show_eec_fit_var = tk.BooleanVar(value=True)
+        self.show_eec_components_var = tk.BooleanVar(
+            value=self._show_eec_components_preference
+        )
         self.show_drt_fit_var = tk.BooleanVar(value=False)
         self.show_drt_recovered_var = tk.BooleanVar(value=False)
         self.hide_legends_var = tk.BooleanVar(value=False)
@@ -2511,6 +2515,7 @@ class EISApplication:
         return blocks, procedures
 
     def _load_preferences(self) -> tuple[str, ...]:
+        self._show_eec_components_preference = False
         self._bayes_drt2_threshold_preference = "1.0"
         self._deterministic_threshold_preference = "4"
         self._refine_z_threshold_preference = "3.5"
@@ -2561,6 +2566,11 @@ class EISApplication:
         }
         try:
             payload = json.loads(self._preferences_path.read_text(encoding="utf-8"))
+            plot_view = payload.get("plot_view", {})
+            if isinstance(plot_view, dict):
+                self._show_eec_components_preference = bool(
+                    plot_view.get("show_eec_components", False)
+                )
             saved_timeout = float(payload.get("fit_timeout_seconds", 10.0))
             if np.isfinite(saved_timeout) and saved_timeout > 0:
                 self._fit_timeout_seconds = saved_timeout
@@ -2698,7 +2708,23 @@ class EISApplication:
             temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             temporary.replace(self._preferences_path)
         except OSError:
-            # The current session still uses the selected folder even if the
+            pass
+
+    def _persist_plot_view_preference(self) -> None:
+        try:
+            payload = json.loads(self._preferences_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            payload = {}
+        plot_view = dict(payload.get("plot_view", {}))
+        plot_view["show_eec_components"] = bool(self.show_eec_components_var.get())
+        payload["plot_view"] = plot_view
+        try:
+            self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._preferences_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            temporary.replace(self._preferences_path)
+        except OSError:
+            # The toggle still applies to the current session even if the
             # optional cross-session preference cannot be written.
             pass
 
@@ -2727,12 +2753,19 @@ class EISApplication:
                 "record_user_actions": self._record_user_actions,
                 "bad_fit_z_threshold": self._correction_z_threshold,
             }
+        components_var = getattr(self, "show_eec_components_var", None)
+        show_eec_components = (
+            bool(components_var.get()) if components_var is not None else False
+        )
         self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._preferences_path.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
                 {
                     "eec_circuits": list(circuits),
+                    "plot_view": {
+                        "show_eec_components": show_eec_components,
+                    },
                     "fit_explorer_x": fit_explorer_x,
                     "drt_explorer_x": drt_explorer_x,
                     "fit_explorer_y": fit_explorer_y,
@@ -3801,6 +3834,12 @@ class EISApplication:
             text="Show EEC fit",
             variable=self.show_eec_fit_var,
             command=self.toggle_fit_visibility,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(
+            self.plot_controls,
+            text="Show EEC components",
+            variable=self.show_eec_components_var,
+            command=self.toggle_eec_components_visibility,
         ).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Checkbutton(
             self.plot_controls,
@@ -4883,6 +4922,22 @@ class EISApplication:
         )
         self.axes.add_collection(self.residual_artist)
         self.axes.add_collection(self.excluded_residual_artist)
+        self.eec_component_artists = []
+        component_colors = (
+            "#2e7d32",
+            "#6a1b9a",
+            "#00838f",
+            "#ad6800",
+            "#c2185b",
+            "#455a64",
+            "#7cb342",
+            "#8e24aa",
+        )
+        for color in component_colors:
+            (artist,) = self.axes.plot(
+                [], [], "--", color=color, linewidth=1.4, alpha=0.9, label="_nolegend_"
+            )
+            self.eec_component_artists.append(artist)
         self.phase_included_artist = None
         self.phase_excluded_artist = None
         self.phase_fit_artist = None
@@ -5010,6 +5065,7 @@ class EISApplication:
         self.drt_axes = None
         self._drt_peak_artists = []
         self._drt_peak_sum_artist = None
+        self.eec_component_artists = []
         self._update_plot_mode_button()
         show_spectrum = self.show_spectrum_var.get()
         show_drt = self.show_drt_var.get()
@@ -7070,6 +7126,7 @@ class EISApplication:
             f"2  Show KK residuals: {'On' if self.show_kk_var.get() else 'Off'}\n"
             f"3  Show DRT: {'On' if self.show_drt_var.get() else 'Off'}\n"
             f"4  Show EEC fit: {'On' if self.show_eec_fit_var.get() else 'Off'}\n"
+            f"5  Show EEC components: {'On' if self.show_eec_components_var.get() else 'Off'}\n"
             f"6  Show DRT fit: {'On' if self.show_drt_fit_var.get() else 'Off'}\n"
             f"9  Show DRT recovered: {'On' if self.show_drt_recovered_var.get() else 'Off'}\n"
             f"b  Nyquist/Bode: {self.plot_mode.title()}\n"
@@ -7099,6 +7156,9 @@ class EISApplication:
                 ),
                 "4": lambda: self._toggle_display_key(
                     "show_eec_fit_var", "toggle_fit_visibility"
+                ),
+                "5": lambda: self._toggle_display_key(
+                    "show_eec_components_var", "toggle_eec_components_visibility"
                 ),
                 "6": lambda: self._toggle_display_key(
                     "show_drt_fit_var", "toggle_drt_fit_visibility"
@@ -10796,6 +10856,7 @@ class EISApplication:
                 residuals = np.stack((measured_points, fitted_points), axis=1)
                 self.residual_artist.set_segments(residuals[included])
                 self.excluded_residual_artist.set_segments(residuals[~included])
+            self._refresh_eec_component_artists(cycle)
         self.included_artist.set_visible(True)
         self.excluded_artist.set_visible(True)
         if self.phase_included_artist is not None:
@@ -10866,6 +10927,49 @@ class EISApplication:
         self.canvas.draw_idle()
         if self.drt_axes is not None or self.kk_axes is not None:
             self.analysis_canvas.draw_idle()
+
+    def _refresh_eec_component_artists(self, cycle) -> None:
+        artists = getattr(self, "eec_component_artists", [])
+        show = (
+            self.plot_mode == "nyquist"
+            and self.show_eec_components_var.get()
+            and cycle.circuit is not None
+            and cycle.fit_parameters is not None
+            and cycle.fit_impedance is not None
+        )
+        curves = []
+        if show:
+            try:
+                names = [parameter.name for parameter in cycle.parameters]
+                values = np.asarray(cycle.fit_parameters, dtype=float).reshape(-1)
+                if cycle.fit_frequency_hz is not None and np.size(cycle.fit_frequency_hz) >= 2:
+                    frequency = np.asarray(cycle.fit_frequency_hz, dtype=float)
+                else:
+                    finite = cycle.frequency_hz[
+                        np.isfinite(cycle.frequency_hz) & (cycle.frequency_hz > 0)
+                    ]
+                    frequency = np.logspace(np.log10(finite[0]), np.log10(finite[-1]), 200)
+                curves = eec_component_curves(cycle.circuit, names, values, frequency)
+            except Exception:
+                curves = []
+        for index, artist in enumerate(artists):
+            if index < len(curves):
+                curve = curves[index]
+                artist.set_data(
+                    curve.shift_ohm + curve.impedance.real, -curve.impedance.imag
+                )
+                artist.set_label(f"{curve.label} (shift {curve.shift_ohm:.6g} Ohm)")
+                artist.set_visible(True)
+            else:
+                artist.set_data([], [])
+                artist.set_visible(False)
+        if self.plot_mode == "nyquist":
+            if self.hide_legends_var.get():
+                legend = self.axes.get_legend()
+                if legend is not None:
+                    legend.set_visible(False)
+            else:
+                self.axes.legend(loc="best")
 
     def _autoscale_to_included(self, cycle) -> None:
         if self.show_all_points_var.get():
@@ -12052,6 +12156,7 @@ class EISApplication:
             "KP_Next": ("show_drt_var", self.toggle_drt_view),
             "KP_4": ("show_eec_fit_var", self.toggle_fit_visibility),
             "KP_Left": ("show_eec_fit_var", self.toggle_fit_visibility),
+            "KP_5": ("show_eec_components_var", self.toggle_eec_components_visibility),
             "KP_6": ("show_drt_fit_var", self.toggle_drt_fit_visibility),
             "KP_Right": ("show_drt_fit_var", self.toggle_drt_fit_visibility),
             "KP_9": ("show_drt_recovered_var", self.toggle_drt_recovered_visibility),
@@ -12064,6 +12169,7 @@ class EISApplication:
                 98: ("show_kk_var", self.toggle_kk_view),
                 99: ("show_drt_var", self.toggle_drt_view),
                 100: ("show_eec_fit_var", self.toggle_fit_visibility),
+                101: ("show_eec_components_var", self.toggle_eec_components_visibility),
                 102: ("show_drt_fit_var", self.toggle_drt_fit_visibility),
                 105: ("show_drt_recovered_var", self.toggle_drt_recovered_visibility),
             }
@@ -12257,6 +12363,10 @@ class EISApplication:
                 self.drt_phase_fit_artist.set_data([], [])
 
     def toggle_fit_visibility(self) -> None:
+        self._refresh_plot(rescale=False)
+
+    def toggle_eec_components_visibility(self) -> None:
+        self._persist_plot_view_preference()
         self._refresh_plot(rescale=False)
 
     def toggle_drt_fit_visibility(self) -> None:

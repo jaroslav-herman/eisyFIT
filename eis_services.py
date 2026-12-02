@@ -2539,6 +2539,152 @@ def _model_fit_curve(
     return fit_frequency, as_1d_array(model.predict(fit_frequency))
 
 
+@dataclass(frozen=True)
+class EECComponentCurve:
+    """One drawable branch of a fitted EEC for Nyquist component display."""
+
+    label: str
+    shift_ohm: float
+    impedance: np.ndarray
+
+
+def _eec_node_label(node: _JacobianNode) -> str:
+    if node.kind == "element":
+        return node.token
+    if node.kind == "series":
+        return "-".join(_eec_node_label(child) for child in node.children)
+    return "p(" + ",".join(_eec_node_label(child) for child in node.children) + ")"
+
+
+def _eec_local_values(node: _JacobianNode, name_to_index: dict[str, int], values: np.ndarray) -> np.ndarray:
+    from impedance.models.circuits.elements import get_element_from_name
+
+    element = get_element_from_name(node.token)
+    count = _ELEMENT_PARAM_COUNTS.get(element)
+    if count is None:
+        raise JacobianUnsupported(f"element {element} has no analytical derivative")
+    local_names = [node.token if count == 1 else f"{node.token}_{i}" for i in range(count)]
+    try:
+        return np.array([values[name_to_index[name]] for name in local_names])
+    except KeyError as error:
+        raise JacobianUnsupported(f"missing parameter {error.args[0]}") from error
+
+
+def _eec_node_impedance(node: _JacobianNode, name_to_index: dict[str, int], values: np.ndarray, frequency: np.ndarray) -> np.ndarray:
+    if node.kind == "element":
+        local_values = _eec_local_values(node, name_to_index, values)
+        return _element_impedance_derivatives(node.token, local_values, frequency)[0]
+    children = [
+        _eec_node_impedance(child, name_to_index, values, frequency) for child in node.children
+    ]
+    if node.kind == "series":
+        return sum(children)
+    admittance = sum((1.0 / child for child in children))
+    if np.any(np.abs(admittance) <= np.finfo(float).eps):
+        raise JacobianUnsupported("singular parallel admittance")
+    return 1.0 / admittance
+
+
+def _eec_node_dc_resistance(node: _JacobianNode, name_to_index: dict[str, int], values: np.ndarray) -> float:
+    """Zero-frequency (DC) resistance of a branch in ohms; inf for blocking elements."""
+    if node.kind == "element":
+        from impedance.models.circuits.elements import get_element_from_name
+
+        element = get_element_from_name(node.token)
+        if element not in _ELEMENT_PARAM_COUNTS:
+            return np.inf
+        local_values = _eec_local_values(node, name_to_index, values)
+        if element in {"R", "G", "K", "Zarc"}:
+            return float(local_values[0])
+        if element == "Gs":
+            return float(local_values[0] / np.tanh(local_values[2]))
+        if element in {"L", "La"}:
+            return 0.0
+        return np.inf  # C, CPE, W, Wo, Ws have no finite DC resistance
+    if node.kind == "series":
+        total = 0.0
+        for child in node.children:
+            dc = _eec_node_dc_resistance(child, name_to_index, values)
+            if not np.isfinite(dc):
+                return np.inf
+            total += dc
+        return total
+    inverse = 0.0
+    for child in node.children:
+        dc = _eec_node_dc_resistance(child, name_to_index, values)
+        if dc == 0.0:
+            return 0.0
+        if np.isfinite(dc):
+            inverse += 1.0 / dc
+    return np.inf if inverse == 0.0 else 1.0 / inverse
+
+
+def eec_component_curves(
+    circuit: str,
+    parameter_names: Iterable[str],
+    parameter_values: Iterable[float],
+    frequency_hz: Iterable[float],
+) -> list[EECComponentCurve]:
+    """Split a fitted series EEC into per-branch curves for Nyquist component display.
+
+    Each top-level parallel branch (e.g. a Randles ``p(R,CPE)``) becomes one
+    curve holding that branch's own impedance, shifted on the real axis by the
+    cumulative DC resistance of all preceding series elements (the R of
+    resistors and Randles branches, 0 for inductors), so each arc appears where
+    it sits in the overall spectrum. Top-level series elements never get their
+    own arc; series elements without a finite DC resistance (e.g. a series C or
+    CPE) contribute no shift.
+    """
+    frequency = as_1d_array(frequency_hz).astype(float)
+    names = list(parameter_names)
+    values = as_1d_array(parameter_values).astype(float)
+    if values.size != len(names):
+        raise ValueError("parameter values and names have different lengths")
+    name_to_index = {name: index for index, name in enumerate(names)}
+    root = _parse_jacobian_circuit(circuit)
+    top_level = root.children if root.kind == "series" else (root,)
+    curves: list[EECComponentCurve] = []
+    shift = 0.0
+    for child in top_level:
+        label = _eec_node_label(child)
+        try:
+            impedance = _eec_node_impedance(child, name_to_index, values, frequency)
+        except JacobianUnsupported:
+            from impedance.models.circuits import CustomCircuit
+            from impedance.models.circuits.circuits import calculateCircuitLength
+
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    branch_model = CustomCircuit(
+                        label, initial_guess=[1.0] * int(calculateCircuitLength(label))
+                    )
+                    branch_names, _units = branch_model.get_param_names()
+                    try:
+                        branch_values = np.array(
+                            [values[name_to_index[name]] for name in branch_names],
+                            dtype=float,
+                        )
+                    except KeyError:
+                        branch_values = np.asarray(branch_model.parameters_, dtype=float)
+                    branch_model.parameters_ = branch_values
+                    impedance = as_1d_array(branch_model.predict(frequency))
+            except Exception as error:
+                raise JacobianUnsupported(f"cannot evaluate branch {label}") from error
+        if child.kind == "parallel":
+            curves.append(
+                EECComponentCurve(
+                    label=label,
+                    shift_ohm=float(shift),
+                    impedance=as_1d_array(impedance),
+                )
+            )
+        dc = _eec_node_dc_resistance(child, name_to_index, values)
+        if np.isfinite(dc):
+            shift += float(dc)
+    return curves
+
+
 def _fit_cycle_impl(
     state: CycleState,
     circuit: str,
