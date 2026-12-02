@@ -25,7 +25,7 @@ Explorer features:
 Explorer action buttons:
 
 - **Delete selected spectra** removes selected rows from the project.
-- **Plot selected spectra** plots selected rows in the main plot.
+- **Plot selected spectra** plots selected rows in the main plot. The popup has **Show legend** (hide the legend) and **Show EEC components** checkboxes; the latter draws each fitted Randles branch as its own dashed Nyquist arc labeled R1, R2, … in the spectrum's color (Nyquist mode only).
 - **Plot selected DRTs** plots DRTs for selected rows.
 - **Plot cell/WE/CE** plots cell, working-electrode, and counter-electrode spectra together when available.
 - **Fit parameters explorer** opens the EEC parameter explorer.

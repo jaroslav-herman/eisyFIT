@@ -10928,30 +10928,34 @@ class EISApplication:
         if self.drt_axes is not None or self.kk_axes is not None:
             self.analysis_canvas.draw_idle()
 
+    def _eec_component_curves_for_cycle(self, cycle) -> list:
+        if (
+            cycle.circuit is None
+            or cycle.fit_parameters is None
+            or cycle.fit_impedance is None
+        ):
+            return []
+        try:
+            names = [parameter.name for parameter in cycle.parameters]
+            values = np.asarray(cycle.fit_parameters, dtype=float).reshape(-1)
+            if cycle.fit_frequency_hz is not None and np.size(cycle.fit_frequency_hz) >= 2:
+                frequency = np.asarray(cycle.fit_frequency_hz, dtype=float)
+            else:
+                finite = cycle.frequency_hz[
+                    np.isfinite(cycle.frequency_hz) & (cycle.frequency_hz > 0)
+                ]
+                frequency = np.logspace(np.log10(finite[0]), np.log10(finite[-1]), 200)
+            return eec_component_curves(cycle.circuit, names, values, frequency)
+        except Exception:
+            return []
+
     def _refresh_eec_component_artists(self, cycle) -> None:
         artists = getattr(self, "eec_component_artists", [])
         show = (
             self.plot_mode == "nyquist"
             and self.show_eec_components_var.get()
-            and cycle.circuit is not None
-            and cycle.fit_parameters is not None
-            and cycle.fit_impedance is not None
         )
-        curves = []
-        if show:
-            try:
-                names = [parameter.name for parameter in cycle.parameters]
-                values = np.asarray(cycle.fit_parameters, dtype=float).reshape(-1)
-                if cycle.fit_frequency_hz is not None and np.size(cycle.fit_frequency_hz) >= 2:
-                    frequency = np.asarray(cycle.fit_frequency_hz, dtype=float)
-                else:
-                    finite = cycle.frequency_hz[
-                        np.isfinite(cycle.frequency_hz) & (cycle.frequency_hz > 0)
-                    ]
-                    frequency = np.logspace(np.log10(finite[0]), np.log10(finite[-1]), 200)
-                curves = eec_component_curves(cycle.circuit, names, values, frequency)
-            except Exception:
-                curves = []
+        curves = self._eec_component_curves_for_cycle(cycle) if show else []
         for index, artist in enumerate(artists):
             if index < len(curves):
                 curve = curves[index]
@@ -18228,6 +18232,13 @@ class EISApplication:
             variable=legend_var,
             command=_toggle_popup_legend,
         ).pack(side=tk.LEFT, padx=(10, 0))
+        show_components_var = tk.BooleanVar(value=self.show_eec_components_var.get())
+        ttk.Checkbutton(
+            controls,
+            text="Show EEC components",
+            variable=show_components_var,
+            command=_render_popup,
+        ).pack(side=tk.LEFT, padx=(10, 0))
 
         figure = Figure(figsize=(8.2, 6.2), dpi=100, constrained_layout=True)
         canvas = FigureCanvasTkAgg(figure, master=popup)
@@ -18340,6 +18351,17 @@ class EISApplication:
                             linewidth=0.8,
                             alpha=0.22,
                         )
+                    if show_components_var.get():
+                        for curve in self._eec_component_curves_for_cycle(cycle):
+                            axes.plot(
+                                curve.shift_ohm + curve.impedance.real,
+                                -curve.impedance.imag,
+                                "--",
+                                color=color,
+                                linewidth=1.4,
+                                alpha=0.9,
+                                label=f"{label} {curve.label}",
+                            )
                 limits = self._popup_active_limits(plotted_cycles)
                 if limits is not None:
                     x_min, x_max, y_min, y_max = limits
