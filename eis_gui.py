@@ -18237,7 +18237,7 @@ class EISApplication:
             controls,
             text="Show EEC components",
             variable=show_components_var,
-            command=_render_popup,
+            command=lambda: _render_popup(),
         ).pack(side=tk.LEFT, padx=(10, 0))
 
         figure = Figure(figsize=(8.2, 6.2), dpi=100, constrained_layout=True)
