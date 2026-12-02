@@ -96,7 +96,7 @@ Opens the settings dialog. Read [preferences.md](preferences.md).
 | Show DRT | Shows or hides the DRT panel. |
 | Show KK residuals | Shows or hides Kramers–Kronig residuals. |
 | Show EEC fit | Shows or hides the fitted equivalent-circuit curve. |
-| Show EEC components (`Alt+5`) | In Nyquist mode, draws each Randles branch of the fitted EEC as its own arc, shifted right by the cumulative DC resistance of the preceding series elements. |
+| Show EEC components (`Alt+5`) | In Nyquist mode, draws each Randles branch of the fitted EEC as its own arc labeled by its R element (R1, R2, …), ordered by characteristic tau so the lowest-tau arc sits closest to the y-axis, each shifted right by the cumulative DC resistance of the lower-tau parts. |
 | Show DRT fit | Shows or hides the fitted DRT model curve. |
 | Show DRT recovered | Shows or hides the spectrum recovered from the DRT model. |
 

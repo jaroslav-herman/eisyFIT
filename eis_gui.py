@@ -10958,7 +10958,7 @@ class EISApplication:
                 artist.set_data(
                     curve.shift_ohm + curve.impedance.real, -curve.impedance.imag
                 )
-                artist.set_label(f"{curve.label} (shift {curve.shift_ohm:.6g} Ohm)")
+                artist.set_label(curve.label)
                 artist.set_visible(True)
             else:
                 artist.set_data([], [])

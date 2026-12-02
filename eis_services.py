@@ -2546,6 +2546,7 @@ class EECComponentCurve:
     label: str
     shift_ohm: float
     impedance: np.ndarray
+    tau_s: float
 
 
 def _eec_node_label(node: _JacobianNode) -> str:
@@ -2619,6 +2620,59 @@ def _eec_node_dc_resistance(node: _JacobianNode, name_to_index: dict[str, int], 
     return np.inf if inverse == 0.0 else 1.0 / inverse
 
 
+def _eec_branch_label(node: _JacobianNode) -> str:
+    """Label a parallel branch by its R element (R1, R2, ...), else the branch text."""
+    from impedance.models.circuits.elements import get_element_from_name
+
+    for child in node.children:
+        if child.kind == "element" and get_element_from_name(child.token) == "R":
+            return child.token
+    return _eec_node_label(node)
+
+
+def _eec_branch_tau(
+    node: _JacobianNode,
+    name_to_index: dict[str, int],
+    values: np.ndarray,
+    frequency: np.ndarray,
+    impedance: np.ndarray,
+) -> float:
+    """Characteristic time constant of a parallel branch in seconds.
+
+    Uses tau = R*C for an R||C branch and the shared ``cpe_tau`` for an R||CPE
+    branch; falls back to the -Im(Z) peak on the evaluation grid.
+    """
+    from impedance.models.circuits.elements import get_element_from_name
+
+    resistance = None
+    capacitance = None
+    q_alpha = None
+    for child in node.children:
+        if child.kind != "element":
+            continue
+        element = get_element_from_name(child.token)
+        local = _eec_local_values(child, name_to_index, values)
+        if element == "R":
+            resistance = float(local[0])
+        elif element == "C":
+            capacitance = float(local[0])
+        elif element == "CPE":
+            q_alpha = (float(local[0]), float(local[1]))
+    if resistance is not None and resistance > 0:
+        if capacitance is not None and capacitance > 0:
+            return resistance * capacitance
+        if q_alpha is not None and q_alpha[0] > 0 and 0.0 < q_alpha[1] <= 1.0:
+            from eis_project import cpe_tau
+
+            return float(cpe_tau(resistance, q_alpha[0], q_alpha[1]))
+    negative_imaginary = -np.asarray(impedance).imag
+    finite = np.isfinite(negative_imaginary) & (frequency > 0)
+    if np.any(finite) and np.max(negative_imaginary[finite]) > 0:
+        index = int(np.argmax(np.where(finite, negative_imaginary, -np.inf)))
+        return float(1.0 / (2.0 * np.pi * frequency[index]))
+    return np.inf
+
+
 def eec_component_curves(
     circuit: str,
     parameter_names: Iterable[str],
@@ -2628,12 +2682,14 @@ def eec_component_curves(
     """Split a fitted series EEC into per-branch curves for Nyquist component display.
 
     Each top-level parallel branch (e.g. a Randles ``p(R,CPE)``) becomes one
-    curve holding that branch's own impedance, shifted on the real axis by the
-    cumulative DC resistance of all preceding series elements (the R of
-    resistors and Randles branches, 0 for inductors), so each arc appears where
-    it sits in the overall spectrum. Top-level series elements never get their
-    own arc; series elements without a finite DC resistance (e.g. a series C or
-    CPE) contribute no shift.
+    curve holding that branch's own impedance, labeled by its R element
+    (R1, R2, ...). Curves are ordered by characteristic tau ascending, and each
+    arc is shifted on the real axis by the cumulative DC resistance of the
+    series elements plus all lower-tau branches (the R of resistors and Randles
+    branches, 0 for inductors), so the lowest-tau arc sits closest to the
+    y-axis and each higher-tau arc further right. Top-level series elements
+    never get their own arc; elements without a finite DC resistance (e.g. a
+    series C or CPE) contribute no shift.
     """
     frequency = as_1d_array(frequency_hz).astype(float)
     names = list(parameter_names)
@@ -2643,10 +2699,18 @@ def eec_component_curves(
     name_to_index = {name: index for index, name in enumerate(names)}
     root = _parse_jacobian_circuit(circuit)
     top_level = root.children if root.kind == "series" else (root,)
-    curves: list[EECComponentCurve] = []
-    shift = 0.0
+    base_shift = 0.0
+    branches = []
     for child in top_level:
-        label = _eec_node_label(child)
+        if child.kind == "parallel":
+            branches.append(child)
+            continue
+        dc = _eec_node_dc_resistance(child, name_to_index, values)
+        if np.isfinite(dc):
+            base_shift += float(dc)
+    decorated = []
+    for child in branches:
+        branch_text = _eec_node_label(child)
         try:
             impedance = _eec_node_impedance(child, name_to_index, values, frequency)
         except JacobianUnsupported:
@@ -2657,7 +2721,7 @@ def eec_component_curves(
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     branch_model = CustomCircuit(
-                        label, initial_guess=[1.0] * int(calculateCircuitLength(label))
+                        branch_text, initial_guess=[1.0] * int(calculateCircuitLength(branch_text))
                     )
                     branch_names, _units = branch_model.get_param_names()
                     try:
@@ -2670,15 +2734,21 @@ def eec_component_curves(
                     branch_model.parameters_ = branch_values
                     impedance = as_1d_array(branch_model.predict(frequency))
             except Exception as error:
-                raise JacobianUnsupported(f"cannot evaluate branch {label}") from error
-        if child.kind == "parallel":
-            curves.append(
-                EECComponentCurve(
-                    label=label,
-                    shift_ohm=float(shift),
-                    impedance=as_1d_array(impedance),
-                )
+                raise JacobianUnsupported(f"cannot evaluate branch {branch_text}") from error
+        tau = _eec_branch_tau(child, name_to_index, values, frequency, impedance)
+        decorated.append((tau, child, impedance))
+    decorated.sort(key=lambda item: item[0])
+    curves: list[EECComponentCurve] = []
+    shift = base_shift
+    for tau, child, impedance in decorated:
+        curves.append(
+            EECComponentCurve(
+                label=_eec_branch_label(child),
+                shift_ohm=float(shift),
+                impedance=as_1d_array(impedance),
+                tau_s=float(tau),
             )
+        )
         dc = _eec_node_dc_resistance(child, name_to_index, values)
         if np.isfinite(dc):
             shift += float(dc)
